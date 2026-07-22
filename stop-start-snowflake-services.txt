@@ -1,0 +1,55 @@
+-- Suspend all credit-consuming services to save costs when done working
+-- Co-authored with CoCo
+--------------------------------------------------------------------------------
+-- SHUTDOWN SCRIPT: Run before ending your session to stop all credit usage
+-- NOTE: Run each statement individually. Some may say "already suspended" — that's OK.
+--------------------------------------------------------------------------------
+USE ROLE ACCOUNTADMIN;
+USE DATABASE MULTICLIENT_DB;
+
+-- =============================================================================
+-- 1. SUSPEND TASKS (scheduled compute — runs every 5 min if not stopped)
+-- =============================================================================
+ALTER TASK IF EXISTS CTRL.TASK_LOAD_CLIENT_MASTER SUSPEND;
+ALTER TASK IF EXISTS CTRL.TASK_LOAD_ACCOUNT SUSPEND;
+ALTER TASK IF EXISTS SILVER.TASK_LOAD_ACCOUNT SUSPEND;
+
+-- =============================================================================
+-- 2. PAUSE PIPES (Snowpipe auto-ingest — charges per file notification)
+-- =============================================================================
+ALTER PIPE IF EXISTS BRONZE.ACCOUNT_PIPE SET PIPE_EXECUTION_PAUSED = TRUE;
+ALTER PIPE IF EXISTS BRONZE.FUND_PIPE    SET PIPE_EXECUTION_PAUSED = TRUE;
+ALTER PIPE IF EXISTS BRONZE.TRANS_PIPE   SET PIPE_EXECUTION_PAUSED = TRUE;
+
+-- =============================================================================
+-- 3. SUSPEND WAREHOUSE (ignore error if already auto-suspended)
+-- =============================================================================
+ALTER WAREHOUSE MULTICLIENT_WH SET AUTO_SUSPEND = 1;
+
+-- =============================================================================
+-- DONE. All billable services are now stopped.
+-- =============================================================================
+
+
+-- =============================================================================
+-- 4. VERIFY everything is stopped
+-- =============================================================================
+SHOW TASKS IN DATABASE MULTICLIENT_DB;              -- all should show state = 'suspended'
+SELECT SYSTEM$PIPE_STATUS('BRONZE.ACCOUNT_PIPE');   -- should show "executionState":"PAUSED"
+SELECT SYSTEM$PIPE_STATUS('BRONZE.FUND_PIPE');      -- should show "executionState":"PAUSED"
+SELECT SYSTEM$PIPE_STATUS('BRONZE.TRANS_PIPE');     -- should show "executionState":"PAUSED"
+SHOW WAREHOUSES LIKE 'MULTICLIENT_WH';             -- should show state = 'SUSPENDED'
+
+
+-- =============================================================================
+-- To RESUME everything when you return:
+USE ROLE ACCOUNTADMIN;
+USE DATABASE MULTICLIENT_DB;
+ALTER WAREHOUSE MULTICLIENT_WH SET AUTO_SUSPEND = 60;
+ALTER WAREHOUSE MULTICLIENT_WH RESUME;
+ALTER PIPE BRONZE.ACCOUNT_PIPE SET PIPE_EXECUTION_PAUSED = FALSE;
+ALTER PIPE BRONZE.FUND_PIPE SET PIPE_EXECUTION_PAUSED = FALSE;
+ALTER PIPE BRONZE.TRANS_PIPE SET PIPE_EXECUTION_PAUSED = FALSE;
+ALTER TASK CTRL.TASK_LOAD_CLIENT_MASTER RESUME;
+ALTER TASK CTRL.TASK_LOAD_ACCOUNT RESUME;
+-- =============================================================================

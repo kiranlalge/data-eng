@@ -1,0 +1,148 @@
+================================================================================
+TEARDOWN SCRIPT
+Multi-Client Account / Fund / Transaction Pipeline (Snowflake)
+Reverses everything created in sql/00-07_*.sql, in safe dependency order
+================================================================================
+
+--------------------------------------------------------------------------------
+HOW TO USE THIS FILE
+--------------------------------------------------------------------------------
+Run the sections top to bottom, in order. The order matters because:
+  - TASKS must be suspended before they can be dropped, and child tasks must be
+    suspended/dropped before their root/predecessor task.
+  - STREAMS depend on their source tables, so they go before table drops.
+  - PIPES reference stages + file formats + tables, so they go before those.
+  - TABLES are dropped GOLD -> SILVER -> BRONZE -> CTRL (reverse of build order),
+    though Snowflake does not enforce FK constraints, so this is just for
+    cleanliness/readability, not a hard requirement.
+  - STAGE and FILE FORMAT go after the pipes that reference them.
+  - SCHEMAS are dropped only after everything inside them is gone (or you can
+    skip straight to SECTION 8 to drop the whole database, which cascades and
+    makes Sections 1-7 optional/redundant).
+  - STORAGE INTEGRATION, WAREHOUSE, and ROLES are account-level objects that
+    live outside the database, so they are dropped last, after the database.
+
+If you just want a fast, total wipe of everything created (and don't need to
+touch account-level roles/warehouse/integration), SECTION 8 alone (DROP DATABASE)
+is sufficient, since it cascades to every schema/table/stage/pipe/stream/task
+inside MULTICLIENT_DB. Sections 1-7 are provided for cases where you want to
+tear down piece by piece, or only remove specific objects.
+
+--------------------------------------------------------------------------------
+SECTION 1: SUSPEND AND DROP TASKS (children first, then roots)
+--------------------------------------------------------------------------------
+USE ROLE MULTICLIENT_LOADER_RL;
+USE DATABASE MULTICLIENT_DB;
+
+-- Child task depends on TASK_LOAD_ACCOUNT via AFTER clause, so suspend/drop it first
+ALTER TASK IF EXISTS GOLD.TASK_LOAD_CLIENT_MASTER SUSPEND;
+-- (Suspend/drop any FUND/TRANS equivalents here too, if you created them per the
+--  suggestion in 07_tasks_streams.sql, e.g. TASK_LOAD_FUND_MASTER, TASK_LOAD_TRANS_GOLD)
+DROP TASK IF EXISTS GOLD.TASK_LOAD_CLIENT_MASTER;
+
+-- Root task
+ALTER TASK IF EXISTS SILVER.TASK_LOAD_ACCOUNT SUSPEND;
+DROP TASK IF EXISTS SILVER.TASK_LOAD_ACCOUNT;
+
+--------------------------------------------------------------------------------
+SECTION 2: DROP STREAMS (depend on BRONZE raw tables)
+--------------------------------------------------------------------------------
+DROP STREAM IF EXISTS BRONZE.ACCOUNT_RAW_STREAM;
+DROP STREAM IF EXISTS BRONZE.FUND_RAW_STREAM;
+DROP STREAM IF EXISTS BRONZE.TRANS_RAW_STREAM;
+
+--------------------------------------------------------------------------------
+SECTION 3: DROP PIPES (reference the stage, file format, and BRONZE tables)
+--------------------------------------------------------------------------------
+DROP PIPE IF EXISTS BRONZE.ACCOUNT_PIPE;
+DROP PIPE IF EXISTS BRONZE.FUND_PIPE;
+DROP PIPE IF EXISTS BRONZE.TRANS_PIPE;
+
+--------------------------------------------------------------------------------
+SECTION 4: DROP GOLD TABLES
+--------------------------------------------------------------------------------
+DROP TABLE IF EXISTS GOLD.BALANCE;
+DROP TABLE IF EXISTS GOLD.TRANS;
+DROP TABLE IF EXISTS GOLD.FUND_MASTER;
+DROP TABLE IF EXISTS GOLD.CLIENT_MASTER;
+
+--------------------------------------------------------------------------------
+SECTION 5: DROP SILVER TABLES
+--------------------------------------------------------------------------------
+DROP TABLE IF EXISTS SILVER.TRANS;
+DROP TABLE IF EXISTS SILVER.FUND;
+DROP TABLE IF EXISTS SILVER.ACCOUNT;
+
+--------------------------------------------------------------------------------
+SECTION 6: DROP BRONZE TABLES
+--------------------------------------------------------------------------------
+DROP TABLE IF EXISTS BRONZE.TRANS_RAW;
+DROP TABLE IF EXISTS BRONZE.FUND_RAW;
+DROP TABLE IF EXISTS BRONZE.ACCOUNT_RAW;
+
+--------------------------------------------------------------------------------
+SECTION 7: DROP STAGE, FILE FORMAT, CTRL TABLES, AND SCHEMAS
+--------------------------------------------------------------------------------
+-- Stage and file format (no longer referenced now that pipes are gone)
+DROP STAGE IF EXISTS BRONZE.LANDING_STG;
+DROP FILE FORMAT IF EXISTS BRONZE.CSV_STANDARD_FF;
+
+-- Control/logging tables
+DROP TABLE IF EXISTS CTRL.PROCESS_LOG;
+DROP TABLE IF EXISTS CTRL.LOAD_CONTROL;
+
+-- Schemas (now empty)
+DROP SCHEMA IF EXISTS GOLD;
+DROP SCHEMA IF EXISTS SILVER;
+DROP SCHEMA IF EXISTS BRONZE;
+DROP SCHEMA IF EXISTS CTRL;
+
+--------------------------------------------------------------------------------
+SECTION 8: DROP DATABASE
+--------------------------------------------------------------------------------
+-- This single statement cascades and removes anything left over from
+-- Sections 1-7 in one shot, so if you skipped straight here, that's fine.
+USE ROLE SYSADMIN;
+DROP DATABASE IF EXISTS MULTICLIENT_DB;
+
+--------------------------------------------------------------------------------
+SECTION 9: DROP STORAGE INTEGRATION (account-level object, requires ACCOUNTADMIN)
+--------------------------------------------------------------------------------
+USE ROLE ACCOUNTADMIN;
+DROP INTEGRATION IF EXISTS multiclient_s3_int;
+-- If a GCS storage integration was also created per the note in
+-- 01_setup_schemas_stages_fileformats.sql, drop it here too, e.g.:
+-- DROP INTEGRATION IF EXISTS multiclient_gcs_int;
+
+--------------------------------------------------------------------------------
+SECTION 10: DROP WAREHOUSE
+--------------------------------------------------------------------------------
+USE ROLE SYSADMIN;
+DROP WAREHOUSE IF EXISTS MULTICLIENT_WH;
+
+--------------------------------------------------------------------------------
+SECTION 11: REVOKE ROLE GRANTS AND DROP ROLES
+--------------------------------------------------------------------------------
+-- Roles must have their grants to users revoked before (or as part of) drop;
+-- DROP ROLE in Snowflake automatically revokes the role from all grantees,
+-- but explicit REVOKE statements are included below for clarity/auditability.
+USE ROLE SECURITYADMIN;
+
+REVOKE ROLE MULTICLIENT_LOADER_RL FROM USER PIPELINE_SVC_USER;  -- adjust to your service user
+REVOKE ROLE MULTICLIENT_READER_RL FROM USER BI_SVC_USER;        -- adjust to your BI user
+
+DROP ROLE IF EXISTS MULTICLIENT_LOADER_RL;
+DROP ROLE IF EXISTS MULTICLIENT_READER_RL;
+
+--------------------------------------------------------------------------------
+SECTION 12: VERIFICATION (optional)
+--------------------------------------------------------------------------------
+-- Confirm nothing remains:
+SHOW DATABASES LIKE 'MULTICLIENT_DB';
+SHOW WAREHOUSES LIKE 'MULTICLIENT_WH';
+SHOW INTEGRATIONS LIKE 'multiclient%';
+SHOW ROLES LIKE 'MULTICLIENT%';
+
+================================================================================
+END OF FILE
+================================================================================

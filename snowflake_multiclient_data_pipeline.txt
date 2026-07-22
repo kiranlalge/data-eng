@@ -1,0 +1,1057 @@
+================================================================================
+END-TO-END DATA ENGINEERING PROJECT
+Multi-Client Account / Fund / Transaction Pipeline
+Snowflake + Python + AWS(S3)/GCP(GCS) + Git
+================================================================================
+
+--------------------------------------------------------------------------------
+SECTION 0: ARCHITECTURE OVERVIEW
+--------------------------------------------------------------------------------
+
+Flow:
+  Python generators -> Local CSV files (per client, per entity, timestamped)
+      -> Upload to Data Lake (S3 or GCS) landing zone
+      -> Snowflake external Stage
+      -> Snowpipe / COPY INTO -> BRONZE schema (RAW, as-is)
+      -> Stored proc / SQL transform -> SILVER schema (cleansed, typed, deduped)
+      -> Stored proc / SQL transform -> GOLD schema (curated master + trans + balance)
+      -> Tasks orchestrate Bronze->Silver->Gold on a schedule
+      -> Every load recorded in CTRL.LOAD_CONTROL, every step logged in CTRL.PROCESS_LOG
+
+Medallion architecture = 3 schemas inside one Snowflake database:
+  BRONZE (raw landing)  ->  SILVER (cleansed/conformed)  ->  GOLD (curated marts)
+Plus a CTRL schema for control/log tables (not counted as a medallion layer).
+
+File naming convention (multi-client, multi-entity):
+  <CLIENT_CODE>_<ENTITY>_<YYYYMMDDHHMISS>.csv
+  e.g. C1_account_20260714093000.csv, C1_fund_20260714093000.csv,
+       C1_trans_20260714093000.csv, C2_account_20260714093000.csv, ...
+
+Source file layouts:
+  account : client_code, client_name, client_location
+  fund    : fund_code, fund_name, currency, rate
+  trans   : client_code, fund_code, trans_type (BUY/SELL), units
+
+Target Snowflake tables (GOLD, minimum required set):
+  client_master (client, client_code, client_name, client_location, created, updated)
+  fund_master   (client, fund_code, fund_name, currency, created, updated)
+  trans         (client, client_code, fund_code, trans_type, units, trans_date)
+  balance       (derived: client, client_code, fund_code, currency, net_units, as_of_date)
+
+
+--------------------------------------------------------------------------------
+SECTION 1: GIT REPOSITORY STRUCTURE
+--------------------------------------------------------------------------------
+
+multiclient-data-pipeline/
+|-- README.md
+|-- requirements.txt
+|-- .gitignore
+|-- config/
+|   |-- datalake_config.yaml          # S3/GCS + Snowflake connection info (no secrets)
+|   |-- clients_config.yaml           # C1, C2, C3 ... client registry
+|-- sql/
+|   |-- 00_setup_warehouse_role_db.sql
+|   |-- 01_setup_schemas_stages_fileformats.sql
+|   |-- 02_setup_ctrl_tables.sql
+|   |-- 03_bronze_tables.sql
+|   |-- 04_silver_tables.sql
+|   |-- 05_gold_tables.sql
+|   |-- 06_snowpipe_setup.sql
+|   |-- 07_tasks_streams.sql
+|   |-- load_account.sql
+|   |-- load_fund.sql
+|   |-- load_trans_and_balance.sql
+|-- python/
+|   |-- common/
+|   |   |-- __init__.py
+|   |   |-- config_loader.py
+|   |   |-- logger.py
+|   |   |-- snowflake_conn.py
+|   |-- generators/
+|   |   |-- __init__.py
+|   |   |-- data_generator.py          # create_master_data() + create_delta_data()
+|   |-- ingestion/
+|   |   |-- __init__.py
+|   |   |-- upload_to_datalake.py      # push CSVs to S3/GCS landing
+|   |   |-- run_snowflake_load.py      # orchestrates COPY INTO + control table
+|-- .git/  (created via `git init`)
+
+.gitignore should contain: __pycache__/, *.pyc, .env, secrets.yaml, /data/, venv/
+
+
+--------------------------------------------------------------------------------
+SECTION 2: config/datalake_config.yaml
+--------------------------------------------------------------------------------
+
+# Data lake location info (used by both upload script and Snowflake external stage)
+datalake:
+  provider: "s3"                       # "s3" or "gcs"
+  s3:
+    bucket: "myco-multiclient-landing"
+    region: "us-east-1"
+    landing_prefix: "landing/"
+    archive_prefix: "archive/"
+  gcs:
+    bucket: "myco-multiclient-landing"
+    landing_prefix: "landing/"
+    archive_prefix: "archive/"
+
+snowflake:
+  account: "myorg-myaccount"
+  warehouse: "MULTICLIENT_WH"
+  database: "MULTICLIENT_DB"
+  role: "MULTICLIENT_LOADER_RL"
+  bronze_schema: "BRONZE"
+  silver_schema: "SILVER"
+  gold_schema: "GOLD"
+  ctrl_schema: "CTRL"
+  # user/password/private key are pulled from environment variables at runtime,
+  # never stored here: SNOWFLAKE_USER, SNOWFLAKE_PASSWORD / SNOWFLAKE_PRIVATE_KEY_PATH
+
+local:
+  output_dir: "./data/generated"
+  entities: ["account", "fund", "trans"]
+
+
+--------------------------------------------------------------------------------
+SECTION 3: config/clients_config.yaml
+--------------------------------------------------------------------------------
+
+clients:
+  - client_code: "C1"
+    client_name: "Client One Capital"
+    client_location: "New York"
+    active: true
+  - client_code: "C2"
+    client_name: "Client Two Advisors"
+    client_location: "London"
+    active: true
+  - client_code: "C3"
+    client_name: "Client Three Partners"
+    client_location: "Singapore"
+    active: true
+
+file_format:
+  timestamp_pattern: "%Y%m%d%H%M%S"
+  filename_pattern: "{client_code}_{entity}_{timestamp}.csv"
+
+
+--------------------------------------------------------------------------------
+SECTION 4: requirements.txt
+--------------------------------------------------------------------------------
+
+snowflake-connector-python[pandas]==3.12.3
+boto3==1.34.144
+google-cloud-storage==2.18.0
+pandas==2.2.2
+Faker==26.0.0
+PyYAML==6.0.1
+python-dotenv==1.0.1
+
+
+--------------------------------------------------------------------------------
+SECTION 5: SNOWFLAKE OBJECT CREATION SCRIPTS
+--------------------------------------------------------------------------------
+
+--------------------------------------------------------------------------------
+-- sql/00_setup_warehouse_role_db.sql
+--------------------------------------------------------------------------------
+USE ROLE SECURITYADMIN;
+
+CREATE ROLE IF NOT EXISTS MULTICLIENT_LOADER_RL
+  COMMENT = 'Role used by pipeline service account to load/transform multi-client data';
+
+CREATE ROLE IF NOT EXISTS MULTICLIENT_READER_RL
+  COMMENT = 'Role for BI / reporting consumers of GOLD schema';
+
+USE ROLE SYSADMIN;
+
+CREATE WAREHOUSE IF NOT EXISTS MULTICLIENT_WH
+  WAREHOUSE_SIZE = 'XSMALL'
+  AUTO_SUSPEND = 60
+  AUTO_RESUME = TRUE
+  INITIALLY_SUSPENDED = TRUE
+  COMMENT = 'Warehouse for multi-client ingestion/transform pipeline';
+
+CREATE DATABASE IF NOT EXISTS MULTICLIENT_DB
+  COMMENT = 'Medallion architecture database for multi-client account/fund/trans data';
+
+GRANT USAGE ON WAREHOUSE MULTICLIENT_WH TO ROLE MULTICLIENT_LOADER_RL;
+GRANT USAGE ON WAREHOUSE MULTICLIENT_WH TO ROLE MULTICLIENT_READER_RL;
+GRANT ALL ON DATABASE MULTICLIENT_DB TO ROLE MULTICLIENT_LOADER_RL;
+
+USE ROLE SECURITYADMIN;
+GRANT ROLE MULTICLIENT_LOADER_RL TO USER PIPELINE_SVC_USER;   -- adjust to your service user
+GRANT ROLE MULTICLIENT_READER_RL TO USER BI_SVC_USER;         -- adjust to your BI user
+
+--------------------------------------------------------------------------------
+-- sql/01_setup_schemas_stages_fileformats.sql
+--------------------------------------------------------------------------------
+USE ROLE MULTICLIENT_LOADER_RL;
+USE WAREHOUSE MULTICLIENT_WH;
+USE DATABASE MULTICLIENT_DB;
+
+-- Medallion architecture: 3 schemas
+CREATE SCHEMA IF NOT EXISTS BRONZE COMMENT = 'Raw landing layer, as-is from source files';
+CREATE SCHEMA IF NOT EXISTS SILVER COMMENT = 'Cleansed, typed, conformed layer';
+CREATE SCHEMA IF NOT EXISTS GOLD   COMMENT = 'Curated business layer: masters, trans, balance';
+
+-- Control/logging schema (outside medallion layers)
+CREATE SCHEMA IF NOT EXISTS CTRL COMMENT = 'Load control and process logging tables';
+
+-- File format for incoming CSVs
+CREATE FILE FORMAT IF NOT EXISTS BRONZE.CSV_STANDARD_FF
+  TYPE = 'CSV'
+  FIELD_DELIMITER = ','
+  SKIP_HEADER = 1
+  FIELD_OPTIONALLY_ENCLOSED_BY = '"'
+  NULL_IF = ('', 'NULL')
+  EMPTY_FIELD_AS_NULL = TRUE
+  COMPRESSION = 'AUTO';
+
+-- Storage integration must be created once by an ACCOUNTADMIN (S3 example shown).
+-- USE ROLE ACCOUNTADMIN;
+-- CREATE STORAGE INTEGRATION multiclient_s3_int
+--   TYPE = EXTERNAL_STAGE
+--   STORAGE_PROVIDER = 'S3'
+--   ENABLED = TRUE
+--   STORAGE_AWS_ROLE_ARN = 'arn:aws:iam::<account_id>:role/multiclient-snowflake-role'
+--   STORAGE_ALLOWED_LOCATIONS = ('s3://myco-multiclient-landing/landing/');
+-- GRANT USAGE ON INTEGRATION multiclient_s3_int TO ROLE MULTICLIENT_LOADER_RL;
+
+USE ROLE MULTICLIENT_LOADER_RL;
+
+-- External stage pointing at the data lake landing zone
+CREATE STAGE IF NOT EXISTS BRONZE.LANDING_STG
+  URL = 's3://myco-multiclient-landing/landing/'
+  STORAGE_INTEGRATION = multiclient_s3_int
+  FILE_FORMAT = BRONZE.CSV_STANDARD_FF
+  COMMENT = 'External stage over S3/GCS landing prefix for account/fund/trans files';
+
+-- For GCS instead, swap URL for 'gcs://myco-multiclient-landing/landing/'
+-- and STORAGE_INTEGRATION for a TYPE = EXTERNAL_STAGE / STORAGE_PROVIDER = 'GCS' integration.
+
+--------------------------------------------------------------------------------
+-- sql/02_setup_ctrl_tables.sql
+--------------------------------------------------------------------------------
+USE DATABASE MULTICLIENT_DB;
+USE SCHEMA CTRL;
+
+CREATE TABLE IF NOT EXISTS CTRL.LOAD_CONTROL (
+  load_id           NUMBER AUTOINCREMENT PRIMARY KEY,
+  client_code       VARCHAR(10),
+  entity            VARCHAR(20),        -- ACCOUNT / FUND / TRANS
+  file_name         VARCHAR(255),
+  file_ts           TIMESTAMP_NTZ,      -- timestamp parsed from file name
+  stage_path        VARCHAR(500),
+  row_count         NUMBER,
+  load_status       VARCHAR(20),        -- STARTED / SUCCESS / FAILED
+  bronze_loaded_at  TIMESTAMP_NTZ,
+  silver_loaded_at  TIMESTAMP_NTZ,
+  gold_loaded_at    TIMESTAMP_NTZ,
+  error_message     VARCHAR(2000),
+  created_at        TIMESTAMP_NTZ DEFAULT CURRENT_TIMESTAMP(),
+  updated_at        TIMESTAMP_NTZ DEFAULT CURRENT_TIMESTAMP()
+);
+
+CREATE TABLE IF NOT EXISTS CTRL.PROCESS_LOG (
+  log_id       NUMBER AUTOINCREMENT PRIMARY KEY,
+  process_name VARCHAR(100),
+  log_level    VARCHAR(10),             -- INFO / WARN / ERROR
+  message      VARCHAR(4000),
+  load_id      NUMBER,                  -- FK to LOAD_CONTROL.load_id, nullable
+  logged_at    TIMESTAMP_NTZ DEFAULT CURRENT_TIMESTAMP()
+);
+
+--------------------------------------------------------------------------------
+-- sql/03_bronze_tables.sql  (raw, all VARCHAR - schema-on-read)
+--------------------------------------------------------------------------------
+USE SCHEMA BRONZE;
+
+CREATE TABLE IF NOT EXISTS BRONZE.ACCOUNT_RAW (
+  client_code     VARCHAR(10),
+  client_name     VARCHAR(200),
+  client_location VARCHAR(200),
+  src_file_name   VARCHAR(255),
+  load_id         NUMBER,
+  loaded_at       TIMESTAMP_NTZ DEFAULT CURRENT_TIMESTAMP()
+);
+
+CREATE TABLE IF NOT EXISTS BRONZE.FUND_RAW (
+  fund_code     VARCHAR(20),
+  fund_name     VARCHAR(200),
+  currency      VARCHAR(10),
+  rate          VARCHAR(50),
+  src_file_name VARCHAR(255),
+  load_id       NUMBER,
+  loaded_at     TIMESTAMP_NTZ DEFAULT CURRENT_TIMESTAMP()
+);
+
+CREATE TABLE IF NOT EXISTS BRONZE.TRANS_RAW (
+  client_code   VARCHAR(10),
+  fund_code     VARCHAR(20),
+  trans_type    VARCHAR(10),
+  units         VARCHAR(50),
+  src_file_name VARCHAR(255),
+  load_id       NUMBER,
+  loaded_at     TIMESTAMP_NTZ DEFAULT CURRENT_TIMESTAMP()
+);
+
+--------------------------------------------------------------------------------
+-- sql/04_silver_tables.sql  (typed, cleansed, deduped)
+--------------------------------------------------------------------------------
+USE SCHEMA SILVER;
+
+CREATE TABLE IF NOT EXISTS SILVER.ACCOUNT (
+  client_code     VARCHAR(10) NOT NULL,
+  client_name     VARCHAR(200),
+  client_location VARCHAR(200),
+  load_id         NUMBER,
+  updated_at      TIMESTAMP_NTZ DEFAULT CURRENT_TIMESTAMP()
+);
+
+CREATE TABLE IF NOT EXISTS SILVER.FUND (
+  fund_code   VARCHAR(20) NOT NULL,
+  fund_name   VARCHAR(200),
+  currency    VARCHAR(10),
+  rate        NUMBER(18,6),
+  load_id     NUMBER,
+  updated_at  TIMESTAMP_NTZ DEFAULT CURRENT_TIMESTAMP()
+);
+
+CREATE TABLE IF NOT EXISTS SILVER.TRANS (
+  client_code VARCHAR(10) NOT NULL,
+  fund_code   VARCHAR(20) NOT NULL,
+  trans_type  VARCHAR(10) NOT NULL,     -- BUY / SELL
+  units       NUMBER(18,4),
+  trans_date  TIMESTAMP_NTZ,
+  load_id     NUMBER,
+  updated_at  TIMESTAMP_NTZ DEFAULT CURRENT_TIMESTAMP()
+);
+
+--------------------------------------------------------------------------------
+-- sql/05_gold_tables.sql  (curated marts - the "minimum required" tables)
+--------------------------------------------------------------------------------
+USE SCHEMA GOLD;
+
+CREATE TABLE IF NOT EXISTS GOLD.CLIENT_MASTER (
+  client          VARCHAR(200),          -- surrogate/display name of client entity
+  client_code     VARCHAR(10) NOT NULL,
+  client_name     VARCHAR(200),
+  client_location VARCHAR(200),
+  created         TIMESTAMP_NTZ DEFAULT CURRENT_TIMESTAMP(),
+  updated         TIMESTAMP_NTZ DEFAULT CURRENT_TIMESTAMP(),
+  CONSTRAINT pk_client_master PRIMARY KEY (client_code)
+);
+
+CREATE TABLE IF NOT EXISTS GOLD.FUND_MASTER (
+  client      VARCHAR(200),               -- owning client, per requirement
+  fund_code   VARCHAR(20) NOT NULL,
+  fund_name   VARCHAR(200),
+  currency    VARCHAR(10),
+  created     TIMESTAMP_NTZ DEFAULT CURRENT_TIMESTAMP(),
+  updated     TIMESTAMP_NTZ DEFAULT CURRENT_TIMESTAMP(),
+  CONSTRAINT pk_fund_master PRIMARY KEY (fund_code)
+);
+
+CREATE TABLE IF NOT EXISTS GOLD.TRANS (
+  client      VARCHAR(200),
+  client_code VARCHAR(10) NOT NULL,
+  fund_code   VARCHAR(20) NOT NULL,
+  trans_type  VARCHAR(10) NOT NULL,       -- BUY / SELL
+  units       NUMBER(18,4),
+  trans_date  TIMESTAMP_NTZ
+);
+
+-- Derived balance mart: net units per client/fund (BUY adds, SELL subtracts)
+CREATE TABLE IF NOT EXISTS GOLD.BALANCE (
+  client      VARCHAR(200),
+  client_code VARCHAR(10) NOT NULL,
+  fund_code   VARCHAR(20) NOT NULL,
+  currency    VARCHAR(10),
+  net_units   NUMBER(18,4),
+  as_of_date  DATE,
+  updated_at  TIMESTAMP_NTZ DEFAULT CURRENT_TIMESTAMP(),
+  CONSTRAINT pk_balance PRIMARY KEY (client_code, fund_code)
+);
+
+--------------------------------------------------------------------------------
+-- sql/06_snowpipe_setup.sql
+--------------------------------------------------------------------------------
+USE SCHEMA BRONZE;
+
+-- Requires event notifications configured on the S3 bucket / GCS bucket
+-- pointing at the Snowpipe notification channel (see Snowflake docs for your cloud).
+
+CREATE PIPE IF NOT EXISTS BRONZE.ACCOUNT_PIPE
+  AUTO_INGEST = TRUE
+  AS
+  COPY INTO BRONZE.ACCOUNT_RAW (client_code, client_name, client_location, src_file_name)
+  FROM (
+    SELECT $1, $2, $3, METADATA$FILENAME
+    FROM @BRONZE.LANDING_STG/account/
+  )
+  FILE_FORMAT = (FORMAT_NAME = BRONZE.CSV_STANDARD_FF)
+  PATTERN = '.*account_.*[.]csv';
+
+CREATE PIPE IF NOT EXISTS BRONZE.FUND_PIPE
+  AUTO_INGEST = TRUE
+  AS
+  COPY INTO BRONZE.FUND_RAW (fund_code, fund_name, currency, rate, src_file_name)
+  FROM (
+    SELECT $1, $2, $3, $4, METADATA$FILENAME
+    FROM @BRONZE.LANDING_STG/fund/
+  )
+  FILE_FORMAT = (FORMAT_NAME = BRONZE.CSV_STANDARD_FF)
+  PATTERN = '.*fund_.*[.]csv';
+
+CREATE PIPE IF NOT EXISTS BRONZE.TRANS_PIPE
+  AUTO_INGEST = TRUE
+  AS
+  COPY INTO BRONZE.TRANS_RAW (client_code, fund_code, trans_type, units, src_file_name)
+  FROM (
+    SELECT $1, $2, $3, $4, METADATA$FILENAME
+    FROM @BRONZE.LANDING_STG/trans/
+  )
+  FILE_FORMAT = (FORMAT_NAME = BRONZE.CSV_STANDARD_FF)
+  PATTERN = '.*trans_.*[.]csv';
+
+--------------------------------------------------------------------------------
+-- sql/07_tasks_streams.sql  (Bronze -> Silver -> Gold orchestration)
+--------------------------------------------------------------------------------
+USE DATABASE MULTICLIENT_DB;
+
+-- Streams capture new rows landed by Snowpipe so tasks only process deltas
+CREATE STREAM IF NOT EXISTS BRONZE.ACCOUNT_RAW_STREAM ON TABLE BRONZE.ACCOUNT_RAW;
+CREATE STREAM IF NOT EXISTS BRONZE.FUND_RAW_STREAM    ON TABLE BRONZE.FUND_RAW;
+CREATE STREAM IF NOT EXISTS BRONZE.TRANS_RAW_STREAM   ON TABLE BRONZE.TRANS_RAW;
+
+-- Root task: Bronze -> Silver (account)
+CREATE TASK IF NOT EXISTS SILVER.TASK_LOAD_ACCOUNT
+  WAREHOUSE = MULTICLIENT_WH
+  SCHEDULE = '5 MINUTE'
+  WHEN SYSTEM$STREAM_HAS_DATA('BRONZE.ACCOUNT_RAW_STREAM')
+AS
+  MERGE INTO SILVER.ACCOUNT tgt
+  USING (
+    SELECT client_code, client_name, client_location, load_id
+    FROM BRONZE.ACCOUNT_RAW_STREAM
+  ) src
+  ON tgt.client_code = src.client_code
+  WHEN MATCHED THEN UPDATE SET
+    client_name = src.client_name, client_location = src.client_location,
+    load_id = src.load_id, updated_at = CURRENT_TIMESTAMP()
+  WHEN NOT MATCHED THEN INSERT (client_code, client_name, client_location, load_id)
+    VALUES (src.client_code, src.client_name, src.client_location, src.load_id);
+
+-- Child task: Silver -> Gold (client_master), chained after TASK_LOAD_ACCOUNT
+CREATE TASK IF NOT EXISTS GOLD.TASK_LOAD_CLIENT_MASTER
+  WAREHOUSE = MULTICLIENT_WH
+  AFTER SILVER.TASK_LOAD_ACCOUNT
+AS
+  MERGE INTO GOLD.CLIENT_MASTER tgt
+  USING (SELECT client_code, client_name, client_location FROM SILVER.ACCOUNT) src
+  ON tgt.client_code = src.client_code
+  WHEN MATCHED THEN UPDATE SET
+    client_name = src.client_name, client_location = src.client_location,
+    client = src.client_name, updated = CURRENT_TIMESTAMP()
+  WHEN NOT MATCHED THEN INSERT (client, client_code, client_name, client_location)
+    VALUES (src.client_name, src.client_code, src.client_name, src.client_location);
+
+-- Equivalent Bronze->Silver->Gold task pairs should be created for FUND and TRANS
+-- (TASK_LOAD_FUND / TASK_LOAD_FUND_MASTER, TASK_LOAD_TRANS / TASK_LOAD_TRANS_GOLD),
+-- following the same MERGE pattern shown above.
+
+-- Tasks are created suspended by default; resume the root tasks explicitly:
+ALTER TASK SILVER.TASK_LOAD_ACCOUNT RESUME;
+ALTER TASK GOLD.TASK_LOAD_CLIENT_MASTER RESUME;
+
+
+--------------------------------------------------------------------------------
+SECTION 6: LOAD SQL SCRIPTS (manual / orchestrator-invoked COPY INTO)
+--------------------------------------------------------------------------------
+
+--------------------------------------------------------------------------------
+-- sql/load_account.sql
+--------------------------------------------------------------------------------
+USE DATABASE MULTICLIENT_DB;
+USE WAREHOUSE MULTICLIENT_WH;
+
+COPY INTO BRONZE.ACCOUNT_RAW (client_code, client_name, client_location, src_file_name)
+FROM (
+  SELECT $1, $2, $3, METADATA$FILENAME
+  FROM @BRONZE.LANDING_STG
+)
+PATTERN = '.*_account_.*[.]csv'
+FILE_FORMAT = (FORMAT_NAME = BRONZE.CSV_STANDARD_FF)
+ON_ERROR = 'ABORT_STATEMENT';
+
+MERGE INTO SILVER.ACCOUNT tgt
+USING (
+  SELECT DISTINCT client_code, client_name, client_location
+  FROM BRONZE.ACCOUNT_RAW
+) src
+ON tgt.client_code = src.client_code
+WHEN MATCHED THEN UPDATE SET
+  client_name = src.client_name, client_location = src.client_location,
+  updated_at = CURRENT_TIMESTAMP()
+WHEN NOT MATCHED THEN INSERT (client_code, client_name, client_location)
+  VALUES (src.client_code, src.client_name, src.client_location);
+
+MERGE INTO GOLD.CLIENT_MASTER tgt
+USING SILVER.ACCOUNT src
+ON tgt.client_code = src.client_code
+WHEN MATCHED THEN UPDATE SET
+  client_name = src.client_name, client_location = src.client_location,
+  client = src.client_name, updated = CURRENT_TIMESTAMP()
+WHEN NOT MATCHED THEN INSERT (client, client_code, client_name, client_location)
+  VALUES (src.client_name, src.client_code, src.client_name, src.client_location);
+
+--------------------------------------------------------------------------------
+-- sql/load_fund.sql
+--------------------------------------------------------------------------------
+COPY INTO BRONZE.FUND_RAW (fund_code, fund_name, currency, rate, src_file_name)
+FROM (
+  SELECT $1, $2, $3, $4, METADATA$FILENAME
+  FROM @BRONZE.LANDING_STG
+)
+PATTERN = '.*_fund_.*[.]csv'
+FILE_FORMAT = (FORMAT_NAME = BRONZE.CSV_STANDARD_FF)
+ON_ERROR = 'ABORT_STATEMENT';
+
+MERGE INTO SILVER.FUND tgt
+USING (
+  SELECT DISTINCT fund_code, fund_name, currency, TRY_TO_NUMBER(rate) AS rate
+  FROM BRONZE.FUND_RAW
+) src
+ON tgt.fund_code = src.fund_code
+WHEN MATCHED THEN UPDATE SET
+  fund_name = src.fund_name, currency = src.currency, rate = src.rate,
+  updated_at = CURRENT_TIMESTAMP()
+WHEN NOT MATCHED THEN INSERT (fund_code, fund_name, currency, rate)
+  VALUES (src.fund_code, src.fund_name, src.currency, src.rate);
+
+MERGE INTO GOLD.FUND_MASTER tgt
+USING SILVER.FUND src
+ON tgt.fund_code = src.fund_code
+WHEN MATCHED THEN UPDATE SET
+  fund_name = src.fund_name, currency = src.currency, updated = CURRENT_TIMESTAMP()
+WHEN NOT MATCHED THEN INSERT (client, fund_code, fund_name, currency)
+  VALUES (NULL, src.fund_code, src.fund_name, src.currency);
+
+--------------------------------------------------------------------------------
+-- sql/load_trans_and_balance.sql
+--------------------------------------------------------------------------------
+COPY INTO BRONZE.TRANS_RAW (client_code, fund_code, trans_type, units, src_file_name)
+FROM (
+  SELECT $1, $2, $3, $4, METADATA$FILENAME
+  FROM @BRONZE.LANDING_STG
+)
+PATTERN = '.*_trans_.*[.]csv'
+FILE_FORMAT = (FORMAT_NAME = BRONZE.CSV_STANDARD_FF)
+ON_ERROR = 'ABORT_STATEMENT';
+
+INSERT INTO SILVER.TRANS (client_code, fund_code, trans_type, units, trans_date)
+SELECT client_code, fund_code, UPPER(trans_type), TRY_TO_NUMBER(units), CURRENT_TIMESTAMP()
+FROM BRONZE.TRANS_RAW;
+
+INSERT INTO GOLD.TRANS (client, client_code, fund_code, trans_type, units, trans_date)
+SELECT cm.client, s.client_code, s.fund_code, s.trans_type, s.units, s.trans_date
+FROM SILVER.TRANS s
+LEFT JOIN GOLD.CLIENT_MASTER cm ON cm.client_code = s.client_code;
+
+-- Balance = net units per client/fund (BUY adds, SELL subtracts)
+MERGE INTO GOLD.BALANCE tgt
+USING (
+  SELECT
+    client_code, fund_code,
+    SUM(CASE WHEN trans_type = 'BUY' THEN units ELSE -units END) AS net_units
+  FROM GOLD.TRANS
+  GROUP BY client_code, fund_code
+) src
+ON tgt.client_code = src.client_code AND tgt.fund_code = src.fund_code
+WHEN MATCHED THEN UPDATE SET
+  net_units = src.net_units, as_of_date = CURRENT_DATE(), updated_at = CURRENT_TIMESTAMP()
+WHEN NOT MATCHED THEN INSERT (client_code, fund_code, net_units, as_of_date)
+  VALUES (src.client_code, src.fund_code, src.net_units, CURRENT_DATE());
+
+
+--------------------------------------------------------------------------------
+SECTION 7: PYTHON - python/common/config_loader.py
+--------------------------------------------------------------------------------
+
+import os
+import yaml
+
+
+def load_yaml(path: str) -> dict:
+    """Load a YAML config file and return it as a dict."""
+    if not os.path.exists(path):
+        raise FileNotFoundError(f"Config file not found: {path}")
+    with open(path, "r") as f:
+        return yaml.safe_load(f)
+
+
+def load_datalake_config(path: str = "config/datalake_config.yaml") -> dict:
+    return load_yaml(path)
+
+
+def load_clients_config(path: str = "config/clients_config.yaml") -> dict:
+    return load_yaml(path)
+
+
+--------------------------------------------------------------------------------
+SECTION 8: PYTHON - python/common/logger.py
+--------------------------------------------------------------------------------
+
+import logging
+import sys
+
+
+def get_logger(name: str, log_file: str = "pipeline.log") -> logging.Logger:
+    """Standard logger used by every script in the pipeline: console + file."""
+    logger = logging.getLogger(name)
+    if logger.handlers:
+        return logger  # avoid duplicate handlers on repeated calls
+
+    logger.setLevel(logging.INFO)
+    fmt = logging.Formatter(
+        "%(asctime)s | %(levelname)-7s | %(name)s | %(message)s"
+    )
+
+    console_handler = logging.StreamHandler(sys.stdout)
+    console_handler.setFormatter(fmt)
+    logger.addHandler(console_handler)
+
+    file_handler = logging.FileHandler(log_file)
+    file_handler.setFormatter(fmt)
+    logger.addHandler(file_handler)
+
+    return logger
+
+
+--------------------------------------------------------------------------------
+SECTION 9: PYTHON - python/common/snowflake_conn.py
+--------------------------------------------------------------------------------
+
+import os
+import snowflake.connector
+from common.logger import get_logger
+
+logger = get_logger(__name__)
+
+
+def get_connection(cfg: dict):
+    """Open a Snowflake connection using config + environment-variable secrets."""
+    sf_cfg = cfg["snowflake"]
+    try:
+        conn = snowflake.connector.connect(
+            account=sf_cfg["account"],
+            user=os.environ["SNOWFLAKE_USER"],
+            password=os.environ.get("SNOWFLAKE_PASSWORD"),
+            warehouse=sf_cfg["warehouse"],
+            database=sf_cfg["database"],
+            role=sf_cfg["role"],
+        )
+        logger.info("Snowflake connection established.")
+        return conn
+    except Exception as exc:
+        logger.error(f"Failed to connect to Snowflake: {exc}")
+        raise
+
+
+--------------------------------------------------------------------------------
+SECTION 10: PYTHON - python/generators/data_generator.py
+--------------------------------------------------------------------------------
+# Generates sample account/fund/trans CSV files per client.
+# create_master_data()  -> initial ACCOUNT + FUND files (full load / master snapshot)
+# create_delta_data()   -> incremental TRANS files (delta / activity load)
+# Both accept the number of rows to generate as an argument.
+
+import os
+import random
+from datetime import datetime
+
+import pandas as pd
+from faker import Faker
+
+from common.config_loader import load_clients_config, load_datalake_config
+from common.logger import get_logger
+
+logger = get_logger(__name__)
+fake = Faker()
+
+TRANS_TYPES = ["BUY", "SELL"]
+CURRENCIES = ["USD", "EUR", "GBP", "SGD", "JPY"]
+
+
+def _timestamp() -> str:
+    return datetime.now().strftime("%Y%m%d%H%M%S")
+
+
+def _output_dir(cfg: dict, entity: str) -> str:
+    out_dir = os.path.join(cfg["local"]["output_dir"], entity)
+    os.makedirs(out_dir, exist_ok=True)
+    return out_dir
+
+
+def create_master_data(
+    num_account_rows: int,
+    num_fund_rows: int,
+    clients_cfg_path: str = "config/clients_config.yaml",
+    datalake_cfg_path: str = "config/datalake_config.yaml",
+) -> list:
+    """
+    Create INITIAL master data files (account + fund) per active client.
+    num_account_rows: number of account rows to generate per client file
+    num_fund_rows:    number of fund rows to generate per client file
+    Returns list of file paths written.
+    """
+    clients_cfg = load_clients_config(clients_cfg_path)
+    dl_cfg = load_datalake_config(datalake_cfg_path)
+    ts = _timestamp()
+    written_files = []
+
+    for client in clients_cfg["clients"]:
+        if not client.get("active", True):
+            continue
+        code = client["client_code"]
+
+        # ---- account file ----
+        account_rows = [
+            {
+                "client_code": code,
+                "client_name": client["client_name"] if i == 0 else f"{client['client_name']} Sub{i}",
+                "client_location": client["client_location"],
+            }
+            for i in range(num_account_rows)
+        ]
+        account_df = pd.DataFrame(account_rows)
+        account_path = os.path.join(
+            _output_dir(dl_cfg, "account"), f"{code}_account_{ts}.csv"
+        )
+        account_df.to_csv(account_path, index=False)
+        logger.info(f"Wrote {len(account_df)} account rows -> {account_path}")
+        written_files.append(account_path)
+
+        # ---- fund file ----
+        fund_rows = [
+            {
+                "fund_code": f"{code}-FUND-{i:04d}",
+                "fund_name": fake.company() + " Fund",
+                "currency": random.choice(CURRENCIES),
+                "rate": round(random.uniform(0.8, 150.0), 4),
+            }
+            for i in range(num_fund_rows)
+        ]
+        fund_df = pd.DataFrame(fund_rows)
+        fund_path = os.path.join(_output_dir(dl_cfg, "fund"), f"{code}_fund_{ts}.csv")
+        fund_df.to_csv(fund_path, index=False)
+        logger.info(f"Wrote {len(fund_df)} fund rows -> {fund_path}")
+        written_files.append(fund_path)
+
+    return written_files
+
+
+def create_delta_data(
+    num_trans_rows: int,
+    clients_cfg_path: str = "config/clients_config.yaml",
+    datalake_cfg_path: str = "config/datalake_config.yaml",
+    fund_codes_by_client: dict = None,
+) -> list:
+    """
+    Create DELTA (incremental) transaction files per active client.
+    num_trans_rows: number of transaction rows to generate per client file
+    fund_codes_by_client: optional {client_code: [fund_code, ...]} to reference
+                           real fund codes already loaded; falls back to synthetic
+                           codes if not supplied.
+    Returns list of file paths written.
+    """
+    clients_cfg = load_clients_config(clients_cfg_path)
+    dl_cfg = load_datalake_config(datalake_cfg_path)
+    ts = _timestamp()
+    written_files = []
+
+    for client in clients_cfg["clients"]:
+        if not client.get("active", True):
+            continue
+        code = client["client_code"]
+        available_funds = (
+            fund_codes_by_client.get(code) if fund_codes_by_client else None
+        ) or [f"{code}-FUND-{i:04d}" for i in range(10)]
+
+        trans_rows = [
+            {
+                "client_code": code,
+                "fund_code": random.choice(available_funds),
+                "trans_type": random.choice(TRANS_TYPES),
+                "units": round(random.uniform(1, 10000), 2),
+            }
+            for _ in range(num_trans_rows)
+        ]
+        trans_df = pd.DataFrame(trans_rows)
+        trans_path = os.path.join(
+            _output_dir(dl_cfg, "trans"), f"{code}_trans_{ts}.csv"
+        )
+        trans_df.to_csv(trans_path, index=False)
+        logger.info(f"Wrote {len(trans_df)} trans rows -> {trans_path}")
+        written_files.append(trans_path)
+
+    return written_files
+
+
+if __name__ == "__main__":
+    # Example manual run:
+    #   python -m generators.data_generator
+    create_master_data(num_account_rows=5, num_fund_rows=20)
+    create_delta_data(num_trans_rows=100)
+
+
+--------------------------------------------------------------------------------
+SECTION 11: PYTHON - python/ingestion/upload_to_datalake.py
+--------------------------------------------------------------------------------
+# Uploads generated CSVs to S3 or GCS landing zone, based on datalake_config.yaml.
+
+import os
+import glob
+
+from common.config_loader import load_datalake_config
+from common.logger import get_logger
+
+logger = get_logger(__name__)
+
+
+def upload_to_s3(local_dir: str, bucket: str, prefix: str):
+    import boto3
+
+    s3 = boto3.client("s3")
+    for filepath in glob.glob(os.path.join(local_dir, "**", "*.csv"), recursive=True):
+        entity = os.path.basename(os.path.dirname(filepath))  # account/fund/trans
+        key = f"{prefix}{entity}/{os.path.basename(filepath)}"
+        try:
+            s3.upload_file(filepath, bucket, key)
+            logger.info(f"Uploaded {filepath} -> s3://{bucket}/{key}")
+        except Exception as exc:
+            logger.error(f"Failed to upload {filepath} to S3: {exc}")
+            raise
+
+
+def upload_to_gcs(local_dir: str, bucket: str, prefix: str):
+    from google.cloud import storage
+
+    client = storage.Client()
+    bucket_obj = client.bucket(bucket)
+    for filepath in glob.glob(os.path.join(local_dir, "**", "*.csv"), recursive=True):
+        entity = os.path.basename(os.path.dirname(filepath))
+        blob_name = f"{prefix}{entity}/{os.path.basename(filepath)}"
+        try:
+            bucket_obj.blob(blob_name).upload_from_filename(filepath)
+            logger.info(f"Uploaded {filepath} -> gcs://{bucket}/{blob_name}")
+        except Exception as exc:
+            logger.error(f"Failed to upload {filepath} to GCS: {exc}")
+            raise
+
+
+def run(datalake_cfg_path: str = "config/datalake_config.yaml"):
+    cfg = load_datalake_config(datalake_cfg_path)
+    provider = cfg["datalake"]["provider"]
+    local_dir = cfg["local"]["output_dir"]
+
+    if provider == "s3":
+        s3_cfg = cfg["datalake"]["s3"]
+        upload_to_s3(local_dir, s3_cfg["bucket"], s3_cfg["landing_prefix"])
+    elif provider == "gcs":
+        gcs_cfg = cfg["datalake"]["gcs"]
+        upload_to_gcs(local_dir, gcs_cfg["bucket"], gcs_cfg["landing_prefix"])
+    else:
+        raise ValueError(f"Unsupported datalake provider: {provider}")
+
+
+if __name__ == "__main__":
+    run()
+
+
+--------------------------------------------------------------------------------
+SECTION 12: PYTHON - python/ingestion/run_snowflake_load.py
+--------------------------------------------------------------------------------
+# Orchestrates: insert a LOAD_CONTROL row -> run COPY INTO / MERGE SQL scripts ->
+# update LOAD_CONTROL status -> write PROCESS_LOG entries. This is what a
+# scheduler (Airflow, cron, AWS Step Functions, GCP Cloud Composer) would call.
+
+import os
+import glob
+import re
+from datetime import datetime
+
+from common.config_loader import load_datalake_config
+from common.logger import get_logger
+from common.snowflake_conn import get_connection
+
+logger = get_logger(__name__)
+
+FILENAME_PATTERN = re.compile(r"(?P<client>[A-Z0-9]+)_(?P<entity>account|fund|trans)_(?P<ts>\d{14})\.csv")
+
+SQL_SCRIPT_BY_ENTITY = {
+    "account": "sql/load_account.sql",
+    "fund": "sql/load_fund.sql",
+    "trans": "sql/load_trans_and_balance.sql",
+}
+
+
+def _run_sql_file(cursor, path: str):
+    with open(path, "r") as f:
+        sql_text = f.read()
+    for statement in [s.strip() for s in sql_text.split(";") if s.strip()]:
+        cursor.execute(statement)
+
+
+def _insert_load_control(cursor, client_code, entity, file_name, file_ts, stage_path):
+    cursor.execute(
+        """
+        INSERT INTO CTRL.LOAD_CONTROL
+          (client_code, entity, file_name, file_ts, stage_path, load_status)
+        VALUES (%s, %s, %s, %s, %s, 'STARTED')
+        """,
+        (client_code, entity.upper(), file_name, file_ts, stage_path),
+    )
+    cursor.execute("SELECT MAX(load_id) FROM CTRL.LOAD_CONTROL")
+    return cursor.fetchone()[0]
+
+
+def _update_load_control(cursor, load_id, status, row_count=None, error_message=None):
+    cursor.execute(
+        """
+        UPDATE CTRL.LOAD_CONTROL
+        SET load_status = %s, row_count = %s, error_message = %s,
+            updated_at = CURRENT_TIMESTAMP()
+        WHERE load_id = %s
+        """,
+        (status, row_count, error_message, load_id),
+    )
+
+
+def _log(cursor, process_name, level, message, load_id=None):
+    cursor.execute(
+        """
+        INSERT INTO CTRL.PROCESS_LOG (process_name, log_level, message, load_id)
+        VALUES (%s, %s, %s, %s)
+        """,
+        (process_name, level, message, load_id),
+    )
+
+
+def process_landed_files(datalake_cfg_path: str = "config/datalake_config.yaml"):
+    cfg = load_datalake_config(datalake_cfg_path)
+    local_dir = cfg["local"]["output_dir"]
+    conn = get_connection(cfg)
+    cursor = conn.cursor()
+
+    try:
+        for filepath in glob.glob(os.path.join(local_dir, "**", "*.csv"), recursive=True):
+            fname = os.path.basename(filepath)
+            match = FILENAME_PATTERN.match(fname)
+            if not match:
+                logger.warning(f"Skipping unrecognized file name: {fname}")
+                continue
+
+            client_code, entity, ts_raw = match["client"], match["entity"], match["ts"]
+            file_ts = datetime.strptime(ts_raw, "%Y%m%d%H%M%S")
+
+            load_id = _insert_load_control(cursor, client_code, entity, fname, file_ts, filepath)
+            _log(cursor, "run_snowflake_load", "INFO", f"Starting load for {fname}", load_id)
+            logger.info(f"[load_id={load_id}] Starting load for {fname}")
+
+            try:
+                _run_sql_file(cursor, SQL_SCRIPT_BY_ENTITY[entity])
+                _update_load_control(cursor, load_id, "SUCCESS")
+                _log(cursor, "run_snowflake_load", "INFO", f"Load succeeded for {fname}", load_id)
+                logger.info(f"[load_id={load_id}] Load succeeded for {fname}")
+            except Exception as exc:
+                conn.rollback()
+                _update_load_control(cursor, load_id, "FAILED", error_message=str(exc))
+                _log(cursor, "run_snowflake_load", "ERROR", f"Load failed for {fname}: {exc}", load_id)
+                logger.error(f"[load_id={load_id}] Load failed for {fname}: {exc}")
+                continue
+
+            conn.commit()
+    finally:
+        cursor.close()
+        conn.close()
+        logger.info("Snowflake connection closed.")
+
+
+if __name__ == "__main__":
+    process_landed_files()
+
+
+--------------------------------------------------------------------------------
+SECTION 13: END-TO-END RUN ORDER
+--------------------------------------------------------------------------------
+
+1) One-time Snowflake setup (run once, in order, as ACCOUNTADMIN/SYSADMIN where noted):
+   sql/00_setup_warehouse_role_db.sql
+   sql/01_setup_schemas_stages_fileformats.sql
+   sql/02_setup_ctrl_tables.sql
+   sql/03_bronze_tables.sql
+   sql/04_silver_tables.sql
+   sql/05_gold_tables.sql
+   sql/06_snowpipe_setup.sql        (optional, for auto-ingest)
+   sql/07_tasks_streams.sql         (optional, for scheduled Bronze->Silver->Gold)
+
+2) Generate sample data:
+   python -m generators.data_generator     # or call create_master_data()/create_delta_data() directly
+
+3) Push files to the data lake:
+   python -m ingestion.upload_to_datalake
+
+4) Load into Snowflake + populate control/log tables:
+   python -m ingestion.run_snowflake_load
+
+   (If Snowpipe + Tasks from step 1 are enabled, steps 3-4 happen automatically
+   once files land in the bucket; run_snowflake_load.py is then only needed for
+   manual/backfill runs or environments without event notifications configured.)
+
+
+--------------------------------------------------------------------------------
+SECTION 14: GIT COMMANDS TO COMMIT THE PROJECT
+--------------------------------------------------------------------------------
+
+cd multiclient-data-pipeline
+git init
+git add .
+git commit -m "Initial commit: multi-client Snowflake medallion pipeline (config, sql, python)"
+git branch -M main
+git remote add origin <your-remote-url>       # e.g. https://github.com/<org>/multiclient-data-pipeline.git
+git push -u origin main
+
+Suggested .gitignore:
+  __pycache__/
+  *.pyc
+  .env
+  config/secrets.yaml
+  data/
+  venv/
+  *.log
+
+
+--------------------------------------------------------------------------------
+SECTION 15: NOTES / NEXT STEPS
+--------------------------------------------------------------------------------
+
+- Replace the storage integration ARN/bucket names with real values before running.
+- Secrets (Snowflake password, AWS/GCP credentials) must come from environment
+  variables, a secrets manager (AWS Secrets Manager / GCP Secret Manager), or a
+  .env file excluded from git - never hardcode them.
+- Extend sql/07_tasks_streams.sql with FUND and TRANS task pairs mirroring the
+  ACCOUNT example (TASK_LOAD_FUND, TASK_LOAD_FUND_MASTER, TASK_LOAD_TRANS,
+  TASK_LOAD_TRANS_GOLD/BALANCE) to complete full Bronze->Silver->Gold automation.
+- For production, consider Snowflake key-pair auth instead of password auth,
+  and an orchestrator (Airflow/Step Functions/Cloud Composer) calling
+  upload_to_datalake.py and run_snowflake_load.py on a schedule.
+- Add CI (GitHub Actions) to lint Python (flake8/black) and validate SQL syntax
+  on every pull request.
+
+================================================================================
+END OF FILE
+================================================================================

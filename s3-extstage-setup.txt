@@ -1,0 +1,158 @@
+-- Multi-client data pipeline: warehouse, roles, database, schemas, stages, and file formats
+-- Co-authored with CoCo
+--
+-- =============================================================================
+-- This script implements Sections 5.0 and 5.1 from the pipeline instructions:
+--   sql/00_setup_warehouse_role_db.sql
+--   sql/01_setup_schemas_stages_fileformats.sql
+-- Adapted for account OK12204 (AWS_AP_SOUTHEAST_7) with S3 bucket in ap-southeast-7.
+-- =============================================================================
+
+
+-- #############################################################################
+-- CLEANUP: Drop all existing objects to start fresh
+-- #############################################################################
+USE ROLE ACCOUNTADMIN;
+
+DROP STAGE IF EXISTS MULTICLIENT_DB.PUBLIC.MULTICLIENT_S3_STG;
+DROP STAGE IF EXISTS MULTICLIENT_DB.PUBLIC.LANDING_STG;
+-- DROP STAGE IF EXISTS MULTICLIENT_DB.BRONZE.LANDING_STG;
+DROP FILE FORMAT IF EXISTS MULTICLIENT_DB.PUBLIC.MY_CSV_FORMAT;
+-- DROP FILE FORMAT IF EXISTS MULTICLIENT_DB.BRONZE.CSV_STANDARD_FF;
+DROP INTEGRATION IF EXISTS MULTICLIENT_S3_INT;
+DROP INTEGRATION IF EXISTS S3_PORTFOLIO_INTEGRATION;
+DROP DATABASE IF EXISTS MULTICLIENT_DB;
+DROP DATABASE IF EXISTS DROPPED_USER$SNOWFLAKEDBT_1784098661;
+DROP WAREHOUSE IF EXISTS MY_WH;
+DROP ROLE IF EXISTS TRANSFORM_ROLE;
+DROP ROLE IF EXISTS MULTICLIENT_LOADER_RL;
+DROP ROLE IF EXISTS MULTICLIENT_READER_RL;
+
+
+-- #############################################################################
+-- 00_setup_warehouse_role_db.sql
+-- #############################################################################
+
+-- Create roles
+USE ROLE SECURITYADMIN;
+
+CREATE ROLE IF NOT EXISTS MULTICLIENT_LOADER_RL
+  COMMENT = 'Role used by pipeline service account to load/transform multi-client data';
+
+CREATE ROLE IF NOT EXISTS MULTICLIENT_READER_RL
+  COMMENT = 'Role for BI / reporting consumers of GOLD schema';
+
+-- Grant roles to current user (KIRANLALGE) for hands-on practice
+GRANT ROLE MULTICLIENT_LOADER_RL TO USER KIRANLALGE;
+GRANT ROLE MULTICLIENT_READER_RL TO USER KIRANLALGE;
+
+-- Create warehouse and database
+USE ROLE SYSADMIN;
+
+CREATE WAREHOUSE IF NOT EXISTS MULTICLIENT_WH
+  WAREHOUSE_SIZE = 'XSMALL'
+  AUTO_SUSPEND = 60
+  AUTO_RESUME = TRUE
+  INITIALLY_SUSPENDED = TRUE
+  COMMENT = 'Warehouse for multi-client ingestion/transform pipeline';
+
+CREATE DATABASE IF NOT EXISTS MULTICLIENT_DB
+  COMMENT = 'Medallion architecture database for multi-client account/fund/trans data';
+
+-- Grant permissions
+GRANT USAGE ON WAREHOUSE MULTICLIENT_WH TO ROLE MULTICLIENT_LOADER_RL;
+GRANT USAGE ON WAREHOUSE MULTICLIENT_WH TO ROLE MULTICLIENT_READER_RL;
+GRANT ALL ON DATABASE MULTICLIENT_DB TO ROLE MULTICLIENT_LOADER_RL;
+
+
+-- #############################################################################
+-- 01_setup_schemas_stages_fileformats.sql
+-- #############################################################################
+
+USE ROLE MULTICLIENT_LOADER_RL;
+USE WAREHOUSE MULTICLIENT_WH;
+USE DATABASE MULTICLIENT_DB;
+
+-- Medallion architecture schemas
+CREATE SCHEMA IF NOT EXISTS BRONZE COMMENT = 'Raw landing layer, as-is from source files';
+CREATE SCHEMA IF NOT EXISTS SILVER COMMENT = 'Cleansed, typed, conformed layer';
+CREATE SCHEMA IF NOT EXISTS GOLD   COMMENT = 'Curated business layer: masters, trans, balance';
+
+-- Control/logging schema
+CREATE SCHEMA IF NOT EXISTS CTRL COMMENT = 'Load control and process logging tables';
+
+-- File format for incoming CSVs
+CREATE FILE FORMAT IF NOT EXISTS BRONZE.CSV_STANDARD_FF
+  TYPE = 'CSV'
+  FIELD_DELIMITER = ','
+  SKIP_HEADER = 1
+  FIELD_OPTIONALLY_ENCLOSED_BY = '"'
+  NULL_IF = ('', 'NULL')
+  EMPTY_FIELD_AS_NULL = TRUE
+  COMPRESSION = 'AUTO';
+
+
+-- #############################################################################
+-- Storage Integration (requires ACCOUNTADMIN)
+-- #############################################################################
+-- IMPORTANT: Snowflake account OK12204 is in AWS_AP_SOUTHEAST_7 (Thailand).
+--            S3 bucket MUST also be in ap-southeast-7 for this to work.
+
+USE ROLE ACCOUNTADMIN;
+
+CREATE STORAGE INTEGRATION IF NOT EXISTS MULTICLIENT_S3_INT
+  TYPE = EXTERNAL_STAGE
+  STORAGE_PROVIDER = 'S3'
+  ENABLED = TRUE
+  STORAGE_AWS_ROLE_ARN = 'arn:aws:iam::411653575946:role/snowflake-aws-role'
+  STORAGE_ALLOWED_LOCATIONS = ('s3://aws-snowflake-data-2026-apse7/landing/');
+
+-- Grant integration usage to the loader role
+GRANT USAGE ON INTEGRATION MULTICLIENT_S3_INT TO ROLE MULTICLIENT_LOADER_RL;
+
+-- Retrieve IAM_USER_ARN and EXTERNAL_ID for AWS trust policy setup:
+DESC INTEGRATION MULTICLIENT_S3_INT;
+-- >>>  STORAGE_AWS_IAM_USER_ARN = arn:aws:iam::842806122230:user/kc8x1000-s
+-- >>>  STORAGE_AWS_EXTERNAL_ID  = OK12204_SFCRole=6_HeBqhWMG4hwdGlgytXqE9EF5hXA=
+--
+-- Then in AWS CloudShell, update the trust policy on snowflake-aws-role:
+--   aws iam update-assume-role-policy --role-name snowflake-aws-role --policy-document '{
+--     "Version": "2012-10-17",
+--     "Statement": [{
+--       "Effect": "Allow",
+--       "Principal": {"AWS": "arn:aws:iam::842806122230:user/kc8x1000-s"},
+--       "Action": "sts:AssumeRole",
+--       "Condition": {"StringEquals": {"sts:ExternalId": "OK12204_SFCRole=6_HeBqhWMG4hwdGlgytXqE9EF5hXA="}}
+--     }]
+--   }'
+
+
+-- #############################################################################
+-- External Stage (pointing at S3 landing zone)
+-- #############################################################################
+
+USE ROLE MULTICLIENT_LOADER_RL;
+USE DATABASE MULTICLIENT_DB;
+
+CREATE STAGE IF NOT EXISTS BRONZE.LANDING_STG
+  URL = 's3://aws-snowflake-data-2026-apse7/landing/'
+  STORAGE_INTEGRATION = MULTICLIENT_S3_INT
+  FILE_FORMAT = BRONZE.CSV_STANDARD_FF
+  COMMENT = 'External stage over S3 landing prefix for account/fund/trans files';
+
+
+-- #############################################################################
+-- Test the connection
+-- #############################################################################
+LIST @BRONZE.LANDING_STG;
+
+-- =============================================================================
+-- SETUP COMPLETE through external stage.
+-- Next steps (not in this file):
+--   02_setup_ctrl_tables.sql    -> CTRL.LOAD_CONTROL, CTRL.PROCESS_LOG
+--   03_bronze_tables.sql        -> BRONZE.ACCOUNT_RAW, FUND_RAW, TRANS_RAW
+--   04_silver_tables.sql        -> SILVER.ACCOUNT, FUND, TRANS
+--   05_gold_tables.sql          -> GOLD.CLIENT_MASTER, FUND_MASTER, TRANS, BALANCE
+--   06_snowpipe_setup.sql       -> Auto-ingest pipes
+--   07_tasks_streams.sql        -> Scheduled Bronze->Silver->Gold transforms
+-- =============================================================================

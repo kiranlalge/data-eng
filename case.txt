@@ -1,0 +1,38 @@
+create a single txt file to cover all the below. Use sections as appropriate.
+
+Build an end to end data engineering project using snowflake, python and aws/gcp and commit the code into git. provide me sample code to build something like this.
+
+input data/files - account, fund, balance
+multi client e.g. C1, C2, C3, etc.
+
+C1_account_YYYYMMDDHHMISS.csv
+C2_account_YYYYMMDDHHMISS.csv
+C3_account_YYYYMMDDHHMISS.csv
+
+C1_fund_YYYYMMDDHHMISS.csv
+C2_fund_YYYYMMDDHHMISS.csv
+C3_fund_YYYYMMDDHHMISS.csv
+
+C1_trans_YYYYMMDDHHMISS.csv
+C2_trans_YYYYMMDDHHMISS.csv
+C3_trans_YYYYMMDDHHMISS.csv
+
+File structure (columns):
+account - client_code, client_name, client_location
+fund - fund_code, fund_name, currency, rate
+trans - client_code, fund_code, trans_type, units
+
+Git scripts/configurations required:
+config file to save data lake (gcs/s3) info
+client code info e.g. C1, C2, C3, etc.
+
+load sql scripts/code for account, fund, balance files (at least)
+
+script for creating all possible snowflake objects - warehhouse, role, tables, tasks, pipe, stage, etc.
+minimum tables required - client_master (client, client_code, client_name, client_location, created, updated), fund_master (client, fund_code, fund_name, currency, created, updated), trans(client, client_code, fund_code, trans_type[BUY/SELL], units, trans_date)
+create 3 schemas to implement medallion architecture
+use logging in scripts
+create and mantain load/control table
+
+build separate function in python to create initial master data files for client and fund. a separate function to create delta files. both functions should accept no. of rows to be created as arguments.
+
